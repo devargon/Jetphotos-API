@@ -13,6 +13,8 @@
 
 const DEFAULT_CACHE_TTL_SECONDS = 21600;
 const JETPHOTOS_BASE_URL = 'https://www.jetphotos.com/showphotos.php';
+const potdInFlight = new Map();
+let jetPhotosRateLimitedUntil = 0;
 const POTD_AIRCRAFT = [
   'Airbus A220', 'Airbus A319', 'Airbus A320', 'Airbus A321',
   'Airbus A330', 'Airbus A340', 'Airbus A350', 'Airbus A380',
@@ -25,7 +27,7 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Expose-Headers': 'X-Cache, X-Mode',
+  'Access-Control-Expose-Headers': 'X-Cache, X-Mode, Retry-After',
 };
 
 export default {
@@ -115,7 +117,11 @@ async function handleRequest(request, env, ctx) {
           details: truncate(fetched.html, 300),
         },
         fetched.status >= 400 ? fetched.status : 502,
-        { 'X-Cache': 'MISS', 'X-Mode': 'workerd-direct' }
+        {
+          'X-Cache': 'MISS',
+          'X-Mode': 'workerd-direct',
+          ...(fetched.status === 429 ? { 'Retry-After': String(fetched.retryAfter) } : {}),
+        }
       );
     }
 
@@ -191,27 +197,43 @@ async function handlePotd(url, env, ctx) {
   const cached = await cache.match(cacheKey);
   if (cached) return json(await cached.json(), 200, { 'X-Cache': 'HIT', 'Cache-Control': `public, max-age=${secondsUntilMidnight}` });
 
+  if (potdInFlight.has(date)) return (await potdInFlight.get(date)).clone();
   const dayNumber = Math.floor(Date.parse(`${date}T00:00:00.000Z`) / 86400000);
+  const pending = findPotd(url, env, ctx, date, dayNumber, secondsUntilMidnight, cache, cacheKey);
+  potdInFlight.set(date, pending);
+  try {
+    return (await pending).clone();
+  } finally {
+    potdInFlight.delete(date);
+  }
+}
+
+async function findPotd(url, env, ctx, date, dayNumber, secondsUntilMidnight, cache, cacheKey) {
   let body;
-  for (let offset = 0; offset < POTD_AIRCRAFT.length; offset++) {
-    const aircraft = POTD_AIRCRAFT[(dayNumber + offset) % POTD_AIRCRAFT.length];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const aircraft = attempt === 0 ? POTD_AIRCRAFT[dayNumber % POTD_AIRCRAFT.length] : '';
     const params = new URLSearchParams({
       'keywords': aircraft,
-      'keywords-type': 'aircraft',
+      'keywords-type': aircraft ? 'aircraft' : 'all',
       'keywords-contain': '3',
       'sort-order': '2',
       'width': '1600',
     });
     const searchResponse = await handleRequest(new Request(new URL(`/search?${params}`, url)), env, ctx);
     const results = await searchResponse.json();
-    if (!searchResponse.ok) return json({ error: 'Photo of the day search failed', date, details: results }, 502);
+    if (!searchResponse.ok) return json(
+      { error: 'Photo of the day search failed', date, details: results },
+      searchResponse.status === 429 ? 429 : 502,
+      searchResponse.status === 429 ? { 'Retry-After': searchResponse.headers.get('Retry-After') || '300' } : {}
+    );
 
     const candidates = (results.photos || []).filter((photo) =>
       photo.photoId && photo.imageUrl !== 'N/A' && photo.photoPageUrl !== 'N/A'
     );
     if (candidates.length) {
       // JetPhotos sorts these results by likes; rotate within the first ten.
-      body = { date, aircraft, photo: candidates[dayNumber % Math.min(candidates.length, 10)] };
+      const photo = candidates[dayNumber % Math.min(candidates.length, 10)];
+      body = { date, aircraft: aircraft || photo.aircraftType, photo };
       break;
     }
   }
@@ -243,6 +265,15 @@ function buildJetPhotosUrl(params) {
 }
 
 async function fetchJetPhotosHtml(jetPhotosUrl) {
+  if (Date.now() < jetPhotosRateLimitedUntil) {
+    return {
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      html: 'JetPhotos rate limit cooldown is active',
+      retryAfter: Math.ceil((jetPhotosRateLimitedUntil - Date.now()) / 1000),
+    };
+  }
   const response = await fetch(jetPhotosUrl, {
     headers: {
       'User-Agent':
@@ -257,11 +288,16 @@ async function fetchJetPhotosHtml(jetPhotosUrl) {
     redirect: 'follow',
   });
   const html = await response.text();
+  const retryAfter = response.status === 429
+    ? Math.max(300, Number.parseInt(response.headers.get('Retry-After') || '', 10) || 0)
+    : undefined;
+  if (retryAfter) jetPhotosRateLimitedUntil = Date.now() + retryAfter * 1000;
   return {
     ok: response.ok,
     status: response.status,
     statusText: response.statusText,
     html,
+    retryAfter,
   };
 }
 
