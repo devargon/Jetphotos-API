@@ -1,7 +1,7 @@
 {
   "name": "jetphotos-api",
   "version": "2.0.0",
-  "description": "Unofficial free self-hosted JetPhotos.com photo search API",
+  "description": "Private aircraft photo metadata API backed by Planespotters.net",
   "private": true,
   "type": "module",
   "scripts": {

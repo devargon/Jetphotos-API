@@ -1,205 +1,107 @@
-/**
- * JetPhotos Unofficial API (free self-hosted via Wrangler/workerd)
- *
- * FREE runtime:
- *   npm start
- *   -> npx wrangler dev  (uses your machine/VPS network + workerd fetch)
- *
- * This works on many residential IPs. Plain Node fetch()/curl often get Cloudflare 403
- * even on the same network because of TLS fingerprint differences.
- *
- * Deploying to Cloudflare's edge (workers.dev) is optional and often blocked by JetPhotos.
- */
+/** Photo metadata for the owner's apps and scripts. Image bytes stay on Planespotters. */
 
+const SOURCE = 'https://api.planespotters.net/pub/photos';
+const DEFAULT_USER_AGENT = 'Jetphotos-API/2.0.0 (+https://github.com/devargon/Jetphotos-API)';
 const DEFAULT_CACHE_TTL_SECONDS = 21600;
-const JETPHOTOS_BASE_URL = 'https://www.jetphotos.com/showphotos.php';
+const POTD_REGISTRATIONS = ['D-AIMA', 'N764YX', 'EI-HMY', 'A7-BEE', 'PH-NXH', 'B-50033'];
+const lookupInFlight = new Map();
 const potdInFlight = new Map();
-let jetPhotosRateLimitedUntil = 0;
-const POTD_AIRCRAFT = [
-  'Airbus A220', 'Airbus A319', 'Airbus A320', 'Airbus A321',
-  'Airbus A330', 'Airbus A340', 'Airbus A350', 'Airbus A380',
-  'Boeing 737', 'Boeing 747', 'Boeing 757', 'Boeing 767',
-  'Boeing 777', 'Boeing 787', 'Embraer ERJ-190-100', 'Embraer ERJ-190-200',
-  'Embraer ERJ-190-300', 'Embraer ERJ-190-400', 'COMAC C919',
-];
+let rateLimitedUntil = 0;
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Expose-Headers': 'X-Cache, X-Mode, Retry-After',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Expose-Headers': 'X-Cache, Retry-After',
 };
 
 export default {
-  async fetch(request, env, ctx) {
-    const response = await handleRequest(request, env || {}, ctx || null);
-    if (request.method === 'HEAD') {
-      return new Response(null, { status: response.status, headers: response.headers });
-    }
-    return response;
+  async fetch(request, env = {}) {
+    const response = await handleRequest(request, env);
+    return request.method === 'HEAD'
+      ? new Response(null, { status: response.status, headers: response.headers })
+      : response;
   },
 };
 
-async function handleRequest(request, env, ctx) {
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: corsHeaders });
-  }
-
+async function handleRequest(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return json({ error: 'Method not allowed. Use GET.' }, 405);
+    return json({ error: 'Method not allowed' }, 405);
   }
 
   const url = new URL(request.url);
-
-  if (url.pathname === '/health') {
-    return json({
-      ok: true,
-      free: true,
-      mode: 'workerd-direct',
-      message:
-        'Free JetPhotos API. Run with npm start (wrangler dev) on a home PC or VPS. Edge deploy to workers.dev is often blocked by JetPhotos.',
-    });
-  }
-
-  if (url.pathname === '/potd') {
-    return handlePotd(url, env, ctx);
-  }
-
-  if (url.pathname !== '/' && url.pathname !== '/search') {
-    return json(
-      {
-        error: 'Not found',
-        endpoints: ['/health', '/', '/search', '/potd'],
-      },
-      404
-    );
-  }
-
-  const jetPhotosUrl = buildJetPhotosUrl(url.searchParams);
-  const cacheTtl = parsePositiveInt(env.CACHE_TTL_SECONDS, DEFAULT_CACHE_TTL_SECONDS);
-  const cache = caches.default;
-  const cacheKey = new Request(`${url.origin}/__cache?${jetPhotosUrl}`, request);
-
-  const cached = await cache.match(cacheKey);
-  if (cached) {
-    try {
-      const data = await cached.json();
-      if (data && typeof data === 'object') {
-        data.meta = { ...(data.meta || {}), cached: true, free: true };
-      }
-      return json(data, cached.status || 200, {
-        'X-Cache': 'HIT',
-        'X-Mode': 'workerd-direct',
-        'Cache-Control': cached.headers.get('Cache-Control') || `public, max-age=${cacheTtl}`,
-      });
-    } catch {
-      const headers = new Headers(cached.headers);
-      headers.set('X-Cache', 'HIT');
-      headers.set('X-Mode', 'workerd-direct');
-      headers.set('Access-Control-Allow-Origin', '*');
-      return new Response(cached.body, { status: cached.status, headers });
-    }
+  if (url.pathname === '/health') return json({ ok: true, provider: 'planespotters' });
+  if (!env.API_TOKEN) return json({ error: 'API_TOKEN is not configured' }, 503);
+  if (request.headers.get('Authorization') !== `Bearer ${env.API_TOKEN}`) {
+    return json({ error: 'Unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer' });
   }
 
   try {
-    const fetched = await fetchJetPhotosHtml(jetPhotosUrl);
-    if (!fetched.ok) {
-      return json(
-        {
-          error: `Failed to fetch source data: ${fetched.status} ${fetched.statusText}`,
-          free: true,
-          mode: 'workerd-direct',
-          targetUrl: jetPhotosUrl,
-          blocked: looksLikeCloudflareBlock(fetched.html),
-          hint: fetched.status === 403
-            ? 'Cloudflare blocked this host IP. Try a residential network, another VPS IP/region, or run locally at home.'
-            : null,
-          details: truncate(fetched.html, 300),
-        },
-        fetched.status >= 400 ? fetched.status : 502,
-        {
-          'X-Cache': 'MISS',
-          'X-Mode': 'workerd-direct',
-          ...(fetched.status === 429 ? { 'Retry-After': String(fetched.retryAfter) } : {}),
-        }
-      );
-    }
-
-    if (looksLikeCloudflareBlock(fetched.html)) {
-      return json(
-        {
-          error: 'Upstream returned a Cloudflare/anti-bot page instead of photo results',
-          free: true,
-          mode: 'workerd-direct',
-          targetUrl: jetPhotosUrl,
-          blocked: true,
-          hint: 'This IP appears blocked. Run on a home network or a different VPS IP.',
-        },
-        502,
-        { 'X-Cache': 'MISS', 'X-Mode': 'workerd-direct' }
-      );
-    }
-
-    const photos = await parsePhotosFromHtml(fetched.html);
-    const body = {
-      photos,
-      count: photos.length,
-      meta: {
-        free: true,
-        mode: 'workerd-direct',
-        provider: 'local-workerd',
-        cached: false,
-        cacheTtlSeconds: cacheTtl,
-        targetUrl: jetPhotosUrl,
-      },
-    };
-
-    const response = json(body, 200, {
-      'X-Cache': 'MISS',
-      'X-Mode': 'workerd-direct',
-      'Cache-Control': `public, max-age=${photos.length ? cacheTtl : Math.min(cacheTtl, 300)}`,
-    });
-
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      const ttl = photos.length ? cacheTtl : Math.min(cacheTtl, 300);
-      ctx.waitUntil(
-        cache.put(
-          cacheKey,
-          new Response(JSON.stringify(body), {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': `public, max-age=${ttl}`,
-            },
-          })
-        )
-      );
-    }
-
-    return response;
+    if (url.pathname === '/potd') return await handlePotd(url, env);
+    if (url.pathname === '/' || url.pathname === '/search') return await handleSearch(url, env);
+    return json({ error: 'Not found', endpoints: ['/health', '/search', '/potd'] }, 404);
   } catch (error) {
-    return json(
-      {
-        error: 'Internal API Proxy Error',
-        details: error instanceof Error ? error.message : String(error),
-        free: true,
-      },
-      500
-    );
+    return json({ error: 'API error', details: error instanceof Error ? error.message : String(error) }, 500);
   }
 }
 
-async function handlePotd(url, env, ctx) {
+async function handleSearch(url, env) {
+  const params = url.searchParams;
+  const allowed = new Set(['registration', 'reg', 'hex', 'keywords', 'keywords-type', 'keywords-contain']);
+  for (const key of params.keys()) {
+    if (!allowed.has(key) || params.getAll(key).length !== 1) {
+      return json({ error: `Unsupported or repeated parameter: ${key}` }, 400);
+    }
+  }
+
+  const legacy = params.has('keywords');
+  if (legacy && (params.get('keywords-type') !== 'registration' ||
+      (params.has('keywords-contain') && params.get('keywords-contain') !== '0'))) {
+    return json({ error: 'Only exact registration lookup is supported for keywords' }, 400);
+  }
+  if (!legacy && (params.has('keywords-type') || params.has('keywords-contain'))) {
+    return json({ error: 'keywords-type and keywords-contain require keywords' }, 400);
+  }
+
+  const identifiers = [params.get('registration'), params.get('reg'), params.get('hex'), legacy ? params.get('keywords') : null]
+    .filter(Boolean);
+  if (identifiers.length !== 1) {
+    return json({ error: 'Supply exactly one registration or hex' }, 400);
+  }
+
+  const kind = params.has('hex') ? 'hex' : 'reg';
+  const identifier = identifiers[0].trim().toUpperCase();
+  if (kind === 'hex' ? !/^[0-9A-F]{6}$/.test(identifier) : !/^[A-Z0-9-]{2,12}$/.test(identifier)) {
+    return json({ error: `Invalid ${kind === 'hex' ? 'hex' : 'registration'}` }, 400);
+  }
+
+  const result = await lookupPhoto(url.origin, kind, identifier, env);
+  if (result.error) return lookupError(result);
+  return json({
+    photos: result.photo ? [result.photo] : [],
+    count: result.photo ? 1 : 0,
+    ...(kind === 'reg' ? { registration: identifier } : { hex: identifier }),
+    meta: { provider: 'planespotters', cached: result.cached },
+  }, 200, {
+    'X-Cache': result.cached ? 'HIT' : 'MISS',
+    'Cache-Control': `private, max-age=${result.ttl}`,
+  });
+}
+
+async function handlePotd(url, env) {
   const date = new Date().toISOString().slice(0, 10);
-  const secondsUntilMidnight = Math.max(0, Math.floor((Date.parse(`${date}T00:00:00.000Z`) + 86400000 - Date.now()) / 1000));
+  const dayNumber = Math.floor(Date.parse(`${date}T00:00:00Z`) / 86400000);
+  const secondsUntilMidnight = Math.max(0, Math.floor((dayNumber + 1) * 86400 - Date.now() / 1000));
   const cache = caches.default;
-  const cacheKey = new Request(`${url.origin}/__potd/v2/${date}`);
+  const cacheKey = new Request(`${url.origin}/__potd/planespotters/v1/${date}`);
   const cached = await cache.match(cacheKey);
-  if (cached) return json(await cached.json(), 200, { 'X-Cache': 'HIT', 'Cache-Control': `public, max-age=${secondsUntilMidnight}` });
+  if (cached) return json(await cached.json(), 200, {
+    'X-Cache': 'HIT', 'Cache-Control': `private, max-age=${secondsUntilMidnight}`,
+  });
 
   if (potdInFlight.has(date)) return (await potdInFlight.get(date)).clone();
-  const dayNumber = Math.floor(Date.parse(`${date}T00:00:00.000Z`) / 86400000);
-  const pending = findPotd(url, env, ctx, date, dayNumber, secondsUntilMidnight, cache, cacheKey);
+  const pending = findPotd(url.origin, env, date, dayNumber, secondsUntilMidnight, cache, cacheKey);
   potdInFlight.set(date, pending);
   try {
     return (await pending).clone();
@@ -208,312 +110,117 @@ async function handlePotd(url, env, ctx) {
   }
 }
 
-async function findPotd(url, env, ctx, date, dayNumber, secondsUntilMidnight, cache, cacheKey) {
-  let body;
+async function findPotd(origin, env, date, dayNumber, ttl, cache, cacheKey) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const aircraft = attempt === 0 ? POTD_AIRCRAFT[dayNumber % POTD_AIRCRAFT.length] : '';
-    const params = new URLSearchParams({
-      'keywords': aircraft,
-      'keywords-type': aircraft ? 'aircraft' : 'all',
-      'keywords-contain': '3',
-      'sort-order': '2',
-      'width': '1600',
-    });
-    const searchResponse = await handleRequest(new Request(new URL(`/search?${params}`, url)), env, ctx);
-    const results = await searchResponse.json();
-    if (!searchResponse.ok) return json(
-      { error: 'Photo of the day search failed', date, details: results },
-      searchResponse.status === 429 ? 429 : 502,
-      searchResponse.status === 429 ? { 'Retry-After': searchResponse.headers.get('Retry-After') || '300' } : {}
-    );
+    const registration = POTD_REGISTRATIONS[(dayNumber + attempt) % POTD_REGISTRATIONS.length];
+    const result = await lookupPhoto(origin, 'reg', registration, env);
+    if (result.error) return lookupError(result);
+    if (!result.photo) continue;
 
-    const candidates = (results.photos || []).filter((photo) =>
-      photo.photoId && photo.imageUrl !== 'N/A' && photo.photoPageUrl !== 'N/A'
-    );
-    if (candidates.length) {
-      // JetPhotos sorts these results by likes; rotate within the first ten.
-      const photo = candidates[dayNumber % Math.min(candidates.length, 10)];
-      body = { date, aircraft: aircraft || photo.aircraftType, photo };
-      break;
-    }
+    const body = { date, registration, photo: result.photo };
+    await cache.put(cacheKey, new Response(JSON.stringify(body), {
+      headers: { 'Cache-Control': `public, max-age=${ttl}` },
+    }));
+    return json(body, 200, { 'X-Cache': 'MISS', 'Cache-Control': `private, max-age=${ttl}` });
   }
-  if (!body) return json({ error: 'No photo of the day candidates found', date }, 502);
-  await cache.put(cacheKey, new Response(JSON.stringify(body), {
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${secondsUntilMidnight}` },
+  return json({ error: 'No daily photo found', date }, 502);
+}
+
+async function lookupPhoto(origin, kind, identifier, env) {
+  const ttl = Math.min(parsePositiveInt(env.CACHE_TTL_SECONDS, DEFAULT_CACHE_TTL_SECONDS), 86400);
+  const key = new Request(`${origin}/__planespotters/v1/${kind}/${identifier}`);
+  const cached = await caches.default.match(key);
+  if (cached) {
+    const data = await cached.json();
+    const remaining = Math.floor((data.expiresAt - Date.now()) / 1000);
+    if (remaining > 0) return { photo: data.photo, cached: true, ttl: remaining };
+  }
+
+  const inFlightKey = key.url;
+  if (lookupInFlight.has(inFlightKey)) return lookupInFlight.get(inFlightKey);
+  const pending = fetchAndCachePhoto(key, kind, identifier, env, ttl);
+  lookupInFlight.set(inFlightKey, pending);
+  try {
+    return await pending;
+  } finally {
+    lookupInFlight.delete(inFlightKey);
+  }
+}
+
+async function fetchAndCachePhoto(key, kind, identifier, env, ttl) {
+  if (Date.now() < rateLimitedUntil) {
+    return { error: 'Planespotters rate limit cooldown is active', status: 429,
+      retryAfter: Math.ceil((rateLimitedUntil - Date.now()) / 1000) };
+  }
+
+  let response;
+  try {
+    response = await fetch(`${SOURCE}/${kind}/${encodeURIComponent(identifier)}`, {
+      headers: {
+        'Accept': 'application/json',
+        'User-Agent': env.PLANESPOTTERS_USER_AGENT || DEFAULT_USER_AGENT,
+      },
+    });
+  } catch (error) {
+    return { error: `Planespotters request failed: ${error instanceof Error ? error.message : String(error)}`, status: 502 };
+  }
+
+  if (!response.ok) {
+    const retryAfter = response.status === 429
+      ? Math.max(300, Number.parseInt(response.headers.get('Retry-After') || '', 10) || 0)
+      : undefined;
+    if (retryAfter) rateLimitedUntil = Date.now() + retryAfter * 1000;
+    return { error: `Planespotters returned ${response.status}`, status: response.status === 429 ? 429 : 502,
+      upstreamStatus: response.status, retryAfter };
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    return { error: 'Planespotters returned invalid JSON', status: 502 };
+  }
+  if (!data || !Array.isArray(data.photos) || data.error) {
+    return { error: data?.error || 'Planespotters returned an invalid response', status: 502 };
+  }
+
+  const sourcePhoto = data.photos[0];
+  if (sourcePhoto && (!sourcePhoto.id || !sourcePhoto.photographer || !sourcePhoto.link ||
+      !sourcePhoto.thumbnail?.src || !sourcePhoto.thumbnail_large?.src)) {
+    return { error: 'Planespotters returned incomplete photo metadata', status: 502 };
+  }
+  const photo = sourcePhoto ? {
+    id: sourcePhoto.id,
+    photoId: sourcePhoto.id,
+    ...(kind === 'reg' ? { registration: identifier } : {}),
+    thumbnail: sourcePhoto.thumbnail,
+    thumbnail_large: sourcePhoto.thumbnail_large,
+    thumbnailUrl: sourcePhoto.thumbnail.src,
+    imageUrl: sourcePhoto.thumbnail_large.src,
+    link: sourcePhoto.link,
+    photoPageUrl: sourcePhoto.link,
+    photographer: sourcePhoto.photographer,
+  } : null;
+  const cacheTtl = photo ? ttl : Math.min(ttl, 300);
+  await caches.default.put(key, new Response(JSON.stringify({ photo, expiresAt: Date.now() + cacheTtl * 1000 }), {
+    headers: { 'Cache-Control': `public, max-age=${cacheTtl}` },
   }));
-  return json(body, 200, { 'X-Cache': 'MISS', 'Cache-Control': `public, max-age=${secondsUntilMidnight}` });
+  return { photo, cached: false, ttl: cacheTtl };
 }
 
-function buildJetPhotosUrl(params) {
-  const jetPhotosParams = new URLSearchParams();
-  jetPhotosParams.set('page', params.get('page') || '1');
-  jetPhotosParams.set('sort-order', params.get('sort-order') || '0');
-  jetPhotosParams.set('keywords-contain', params.get('keywords-contain') || '3');
-  jetPhotosParams.set('keywords-type', params.get('keywords-type') || 'all');
-  jetPhotosParams.set('keywords', params.get('keywords') || '');
-  jetPhotosParams.set('aircraft', params.get('aircraft') || 'all');
-  jetPhotosParams.set('airline', params.get('airline') || 'all');
-  jetPhotosParams.set('country-location', params.get('country') || 'all');
-  jetPhotosParams.set('photo-year', params.get('year') || 'all');
-  jetPhotosParams.set('photographer-group', params.get('photographer') || 'all');
-  jetPhotosParams.set('category', params.get('category') || 'all');
-  jetPhotosParams.set('width', params.get('width') || '');
-  jetPhotosParams.set('height', params.get('height') || '');
-  jetPhotosParams.set('genre', 'all');
-  jetPhotosParams.set('search-type', 'Advanced');
-  return `${JETPHOTOS_BASE_URL}?${jetPhotosParams.toString()}`;
-}
-
-async function fetchJetPhotosHtml(jetPhotosUrl) {
-  if (Date.now() < jetPhotosRateLimitedUntil) {
-    return {
-      ok: false,
-      status: 429,
-      statusText: 'Too Many Requests',
-      html: 'JetPhotos rate limit cooldown is active',
-      retryAfter: Math.ceil((jetPhotosRateLimitedUntil - Date.now()) / 1000),
-    };
-  }
-  const response = await fetch(jetPhotosUrl, {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept:
-        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      Referer: 'https://www.jetphotos.com/',
-      'Cache-Control': 'no-cache',
-      Pragma: 'no-cache',
-    },
-    redirect: 'follow',
-  });
-  const html = await response.text();
-  const retryAfter = response.status === 429
-    ? Math.max(300, Number.parseInt(response.headers.get('Retry-After') || '', 10) || 0)
-    : undefined;
-  if (retryAfter) jetPhotosRateLimitedUntil = Date.now() + retryAfter * 1000;
-  return {
-    ok: response.ok,
-    status: response.status,
-    statusText: response.statusText,
-    html,
-    retryAfter,
-  };
-}
-
-function looksLikeCloudflareBlock(html) {
-  const sample = String(html || '').slice(0, 8000).toLowerCase();
-  return (
-    sample.includes('sorry, you have been blocked') ||
-    sample.includes('cf-browser-verification') ||
-    sample.includes('just a moment...') ||
-    sample.includes('attention required! | cloudflare') ||
-    sample.includes('cdn-cgi/challenge-platform')
-  );
-}
-
-async function parsePhotosFromHtml(html) {
-  const photos = [];
-  const handler = new PhotoStreamHandler(photos);
-
-  await new HTMLRewriter()
-    .on('div[data-photo]', { element: handler.divElement.bind(handler) })
-    .on('img.result__photo', { element: handler.imgElement.bind(handler) })
-    .on('a.result__photoLink', { element: handler.photoLinkElement.bind(handler) })
-    .on('.result__infoListText', {
-      element: handler.infoListItemElement.bind(handler),
-      text: handler.infoListTextAccumulator.bind(handler),
-    })
-    .on('.result__infoListText a', {
-      element: handler.linkInInfoTextElement.bind(handler),
-      text: handler.linkTextInInfoTextAccumulator.bind(handler),
-    })
-    .on('.result__stat', {
-      element: handler.statElement.bind(handler),
-      text: handler.statTextAccumulator.bind(handler),
-    })
-    .transform(new Response(html))
-    .text();
-
-  return photos;
-}
-
-class PhotoStreamHandler {
-  constructor(photosArray) {
-    this.photos = photosArray;
-    this.currentPhoto = null;
-    this.currentStatText = '';
-    this.isInsideInfoListItem = false;
-    this.currentInfoListText = '';
-    this.currentLinkHref = '';
-    this.currentLinkText = '';
-  }
-
-  divElement(element) {
-    if (!element.hasAttribute('data-photo')) return;
-
-    this.currentPhoto = {
-      photoId: element.getAttribute('data-photo'),
-      thumbnailUrl: 'N/A',
-      imageUrl: 'N/A',
-      photoPageUrl: 'N/A',
-      registration: 'N/A',
-      registrationUrl: 'N/A',
-      aircraftType: 'N/A',
-      airline: 'N/A',
-      airlineUrl: 'N/A',
-      photographer: 'N/A',
-      photographerUrl: 'N/A',
-      location: 'N/A',
-      locationUrl: 'N/A',
-      photoDate: 'N/A',
-      uploadedDate: 'N/A',
-      likes: '0',
-      comments: '0',
-      views: '0',
-    };
-
-    element.onEndTag(() => {
-      if (!this.currentPhoto) return;
-      this.currentPhoto.aircraftType =
-        this.currentPhoto.aircraftType.replace(/[\\/:*?"<>|]/g, '').trim() || 'Unknown';
-      this.photos.push(this.currentPhoto);
-      this.currentPhoto = null;
-    });
-  }
-
-  imgElement(element) {
-    if (!this.currentPhoto) return;
-    const src = element.getAttribute('src');
-    if (src) {
-      this.currentPhoto.thumbnailUrl = src.startsWith('//') ? `https:${src}` : src;
-      this.currentPhoto.imageUrl = this.currentPhoto.thumbnailUrl.replace('/400/', '/full/');
-    }
-    const altText = element.getAttribute('alt');
-    if (altText) {
-      const parts = altText.split('-').map((p) => p.trim());
-      if (parts.length >= 3) {
-        this.currentPhoto.registration = parts[0];
-        this.currentPhoto.aircraftType = parts[1];
-        this.currentPhoto.airline = parts[2];
-      }
-    }
-  }
-
-  photoLinkElement(element) {
-    if (!this.currentPhoto) return;
-    const href = element.getAttribute('href');
-    if (href) this.currentPhoto.photoPageUrl = `https://www.jetphotos.com${href}`;
-  }
-
-  infoListItemElement(element) {
-    if (!this.currentPhoto) return;
-    this.isInsideInfoListItem = true;
-    this.currentInfoListText = '';
-    this.currentLinkHref = '';
-    this.currentLinkText = '';
-
-    element.onEndTag(() => {
-      if (!this.currentPhoto) return;
-      this.isInsideInfoListItem = false;
-
-      const fullText = this.currentInfoListText.trim();
-      let valueToUse = this.currentLinkText ? this.currentLinkText.trim() : fullText;
-
-      if (!this.currentLinkText) {
-        if (fullText.includes('Reg:')) valueToUse = fullText.replace('Reg:', '').trim().split(' ')[0];
-        else if (fullText.includes('Aircraft:')) valueToUse = fullText.replace('Aircraft:', '').trim();
-        else if (fullText.includes('Airline:')) valueToUse = fullText.replace('Airline:', '').trim();
-        else if (fullText.includes('Location:')) valueToUse = fullText.replace('Location:', '').trim();
-        else if (fullText.includes('Photo date:')) valueToUse = fullText.replace('Photo date:', '').trim();
-        else if (fullText.includes('Uploaded:')) valueToUse = fullText.replace('Uploaded:', '').trim();
-        else if (fullText.includes('By:') || fullText.includes('Photographer:')) {
-          valueToUse = fullText.replace('By:', '').replace('Photographer:', '').trim();
-        }
-      }
-
-      if (fullText.includes('Reg:')) {
-        this.currentPhoto.registration = valueToUse.replace(/\s+photos$/i, '').trim();
-        this.currentPhoto.registrationUrl = this.currentLinkHref
-          ? `https://www.jetphotos.com${this.currentLinkHref}`
-          : 'N/A';
-      } else if (fullText.includes('Aircraft:')) {
-        this.currentPhoto.aircraftType = valueToUse;
-      } else if (fullText.includes('Airline:')) {
-        this.currentPhoto.airline = valueToUse;
-        this.currentPhoto.airlineUrl = this.currentLinkHref
-          ? `https://www.jetphotos.com${this.currentLinkHref}`
-          : 'N/A';
-      } else if (fullText.includes('Location:')) {
-        this.currentPhoto.location = valueToUse;
-        this.currentPhoto.locationUrl = this.currentLinkHref
-          ? `https://www.jetphotos.com${this.currentLinkHref}`
-          : 'N/A';
-      } else if (fullText.includes('Photo date:')) {
-        this.currentPhoto.photoDate = valueToUse;
-      } else if (fullText.includes('Uploaded:')) {
-        this.currentPhoto.uploadedDate = valueToUse;
-      } else if (fullText.includes('By:') || fullText.includes('Photographer:')) {
-        this.currentPhoto.photographer = valueToUse;
-        this.currentPhoto.photographerUrl = this.currentLinkHref
-          ? `https://www.jetphotos.com${this.currentLinkHref}`
-          : 'N/A';
-      }
-    });
-  }
-
-  infoListTextAccumulator(textChunk) {
-    if (this.isInsideInfoListItem) this.currentInfoListText += textChunk.text;
-  }
-
-  linkInInfoTextElement(element) {
-    if (this.currentPhoto && this.isInsideInfoListItem) {
-      this.currentLinkHref = element.getAttribute('href');
-      this.currentLinkText = '';
-    }
-  }
-
-  linkTextInInfoTextAccumulator(textChunk) {
-    if (this.currentPhoto && this.isInsideInfoListItem && this.currentLinkHref) {
-      this.currentLinkText += textChunk.text;
-    }
-  }
-
-  statElement(element) {
-    if (!this.currentPhoto) return;
-    this.currentStatText = '';
-    element.onEndTag(() => {
-      const text = this.currentStatText;
-      const valueMatch = text.match(/\d+/);
-      const value = valueMatch ? valueMatch[0] : '0';
-      if (text.includes('Likes:')) this.currentPhoto.likes = value;
-      else if (text.includes('Comments:')) this.currentPhoto.comments = value;
-      else if (text.includes('Views:')) this.currentPhoto.views = value;
-    });
-  }
-
-  statTextAccumulator(textChunk) {
-    if (this.currentPhoto) this.currentStatText += textChunk.text;
-  }
+function lookupError(result) {
+  return json({ error: result.error, ...(result.upstreamStatus ? { upstreamStatus: result.upstreamStatus } : {}) },
+    result.status, result.retryAfter ? { 'Retry-After': String(result.retryAfter) } : {});
 }
 
 function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      ...corsHeaders,
-      ...extra,
-    },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store', ...corsHeaders, ...extra },
   });
 }
 
 function parsePositiveInt(value, fallback) {
-  const n = Number.parseInt(String(value ?? ''), 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-function truncate(text, max) {
-  if (!text) return '';
-  return text.length > max ? `${text.slice(0, max)}...` : text;
+  const number = Number.parseInt(String(value ?? ''), 10);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
 }

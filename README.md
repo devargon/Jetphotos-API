@@ -1,341 +1,96 @@
-# JetPhotos API
+# Aircraft Photo API
 
-Unofficial **free** self-hosted API for [JetPhotos.com](https://www.jetphotos.com) aircraft photo search.
+This repo keeps its historical `jetphotos-api` process name, but now reads photo metadata from the [Planespotters.net Photo API](https://www.planespotters.net/photo/api). It is for the owner's websites, apps, and scripts. It does not fetch, store, or proxy image files.
 
-Returns structured JSON for registration / aircraft / airline / photographer searches.
+Planespotters provides a photo for a known registration or ICAO hex. It does not provide the former JetPhotos search by aircraft type, airline, photographer, likes, or page number. Unsupported search parameters return HTTP 400 instead of silently returning different results.
 
-> **No paid scraper keys required.**  
-> Run it on your computer or a VPS with `npm start`.
-
-## Status
-
-| Check | Result |
-|-------|--------|
-| Local self-host (`npm start`) | Works |
-| Paid proxy required | No |
-| Cloudflare Workers edge deploy (`npm run deploy`) | Often blocked by JetPhotos (`403`) |
-
-Verified locally against a live JetPhotos search (`Boeing 747`) returning photo JSON with `meta.free: true` and `meta.mode: "workerd-direct"`.
-
-## Free by design
-
-JetPhotos is Cloudflare-protected. Direct scrapes from Cloudflare’s edge (and many plain `curl`/Node fetches) get `403 Forbidden`.
-
-This project’s free path is:
-
-```text
-Client → this API on your PC/VPS (Wrangler/workerd) → JetPhotos HTML → JSON
-```
-
-| Where you run it | Free? | Usually works? | Notes |
-|------------------|-------|----------------|-------|
-| **Your computer (recommended)** | yes | yes | Best option. Uses your residential network. |
-| **VPS** | VPS may cost money | maybe | Some datacenter IPs get Cloudflare `403`. Test first. |
-| **Cloudflare Workers edge deploy** | yes | often **no** | JetPhotos blocks many Worker edge requests. |
-
-### Why Wrangler instead of plain Node?
-
-On the same home network:
-
-- plain `curl` / Node `fetch` → often Cloudflare **403**
-- this app via **Wrangler/workerd** → often **works**
-
-So the free server runtime is **Wrangler** (`workerd`), not a raw Node HTTP scraper and not a paid proxy.
-
----
-
-## Requirements
-
-- Node.js 18+
-- npm
-- Network access to `www.jetphotos.com`
-
-## Quick start (local, free)
+## Set up
 
 ```bash
-git clone https://github.com/roowus/Jetphotos-API.git
-cd Jetphotos-API
-npm install
+npm ci
+cp .dev.vars.example .dev.vars
+# Edit .dev.vars: set API_TOKEN to a long random value and set a contact-bearing User-Agent.
 npm start
 ```
 
-Leave that terminal running. In another terminal:
+Wrangler reads `.dev.vars` when started locally or under PM2. Keep this file private; it is ignored by Git. `API_TOKEN` is required for all photo routes. `/health` remains available without a token. The API accepts requests from any origin and location, but only clients with the token can read photo data. Keep the token in your server-side app or scripts; a token embedded in public browser JavaScript is visible to visitors.
+
+On Ubuntu, you can generate a token with `openssl rand -hex 32`. The default User-Agent identifies this project and its GitHub URL; set `PLANESPOTTERS_USER_AGENT` to your own app name and contact URL or email if you deploy a fork.
 
 ```bash
-# health
-curl -s http://127.0.0.1:8787/health | jq .
-
-# sample search
-curl -s "http://127.0.0.1:8787/?page=1&sort-order=0&keywords=Boeing%20747&keywords-type=aircraft&keywords-contain=3" \
-  | jq '{count, free: .meta.free, mode: .meta.mode, first: .photos[0].registration}'
-
-# automated smoke test
-npm run test:api
+pm2 restart jetphotos-api
+pm2 logs jetphotos-api --lines 50
 ```
 
-### Pass criteria
+`npm start` uses Wrangler on port 8787. If your Caddy route strips `/jetphotos`, the public base is `https://sf.nogra.app/jetphotos`; the local base remains `http://127.0.0.1:8787`.
+
+## API
+
+Send `Authorization: Bearer <API_TOKEN>` with each photo request. `GET` and `HEAD` are supported; `OPTIONS` supports browser preflight.
+
+### `GET /search?registration=D-AIMA`
+
+### `GET /search?hex=4CA87C`
+
+`GET /?registration=...` and `GET /?hex=...` are equivalent. For older callers, `?keywords=D-AIMA&keywords-type=registration&keywords-contain=0` also performs an exact registration lookup. A missing photo returns `200` with `photos: []` and `count: 0`.
 
 ```json
 {
-  "count": 52,
-  "free": true,
-  "mode": "workerd-direct",
-  "first": "N452PA"
-}
-```
-
-Local base URL:
-
-```text
-http://127.0.0.1:8787
-```
-
-If health works but search returns `403`, your current IP is blocked by JetPhotos/Cloudflare. Try another network or VPS IP.
-
----
-
-## API reference
-
-### `GET /health`
-
-```json
-{
-  "ok": true,
-  "free": true,
-  "mode": "workerd-direct"
-}
-```
-
-### `GET /` or `GET /search`
-
-#### Query parameters
-
-| Parameter | Description | Example |
-|-----------|-------------|---------|
-| `page` | Page number | `1` |
-| `sort-order` | `0`=Recent, `1`=Views, `2`=Likes | `1` |
-| `keywords` | Search term | `Boeing 747` |
-| `keywords-type` | `all`, `aircraft`, `registration`, `photographer` | `aircraft` |
-| `keywords-contain` | `0`=exact, `1`=starts, `2`=ends, `3`=contains | `3` |
-| `aircraft` | Aircraft model filter | `Airbus A320` |
-| `airline` | Airline filter | `Delta Air Lines` |
-| `country` | Location filter | `United States` |
-| `year` | Photo year | `2024` |
-| `photographer` | Photographer filter | `John Doe` |
-| `width` | Min width (px) | `1920` |
-| `height` | Min height (px) | `1080` |
-
-#### Example response
-
-```json
-{
-  "photos": [
-    {
-      "photoId": "12345678",
-      "registration": "N787BK",
-      "aircraftType": "Boeing 787-8 Dreamliner",
-      "airline": "United Airlines",
-      "photographer": "John Smith",
-      "location": "Los Angeles International Airport",
-      "imageUrl": "https://cdn.jetphotos.com/full/6/12345678.jpg",
-      "likes": "142",
-      "views": "5847"
-    }
-  ],
+  "registration": "D-AIMA",
+  "photos": [{
+    "id": "1964074",
+    "photoId": "1964074",
+    "registration": "D-AIMA",
+    "thumbnail": { "src": "https://t.plnspttrs.net/..._t.jpg", "size": { "width": 200, "height": 113 } },
+    "thumbnail_large": { "src": "https://t.plnspttrs.net/..._280.jpg", "size": { "width": 498, "height": 280 } },
+    "link": "https://www.planespotters.net/photo/1964074/...?utm_source=api",
+    "photographer": "FLX.Aviation"
+  }],
   "count": 1,
-  "meta": {
-    "free": true,
-    "mode": "workerd-direct",
-    "provider": "local-workerd",
-    "cached": false
-  }
+  "meta": { "provider": "planespotters", "cached": false }
 }
 ```
 
-CORS is open (`Access-Control-Allow-Origin: *`).
+These are thumbnails, not full-resolution photos. For older clients, `photoId`, `thumbnailUrl`, `imageUrl`, and `photoPageUrl` are also present; `imageUrl` is the large thumbnail URL. Use the returned image and link URLs unchanged. Display the photographer's name visibly beside the image, and link the thumbnail to `link`.
 
 ### `GET /potd`
 
-Returns one JetPhotos photo for the current UTC date:
+Returns a deterministic daily pick for the current UTC date. This is **our selection**, not Planespotters' Editor's Choice or an official photo of the day. It rotates through six registrations checked for live photos and tries one more if the day's registration has no photo. The choice is cached until midnight UTC.
 
 ```json
 {
-  "date": "2026-11-24",
-  "aircraft": "Boeing 747",
-  "photo": { "photoId": "12278357", "imageUrl": "https://cdn.jetphotos.com/full/..." }
+  "date": "2026-12-27",
+  "registration": "D-AIMA",
+  "photo": { "id": "1964074", "thumbnail": {}, "thumbnail_large": {}, "link": "https://www.planespotters.net/photo/...", "photographer": "FLX.Aviation" }
 }
 ```
 
-The first request of a UTC day searches JetPhotos; subsequent requests use the cached choice until midnight UTC. Concurrent requests share the same lookup. Days with no requests trigger no search. The aircraft family rotates by UTC date. If that family has no suitable results, one broad search is tried. The search uses JetPhotos likes sorting and a minimum width of 1600 pixels. It selects from the first ten results with a photo ID, full image URL, and photo page URL. No airline, location, or photo year restriction is applied.
+The example illustrates the shape; today's registration and photo will vary. Image and photo links are returned exactly as supplied by Planespotters.
 
-The search list is: Airbus A220, A319, A320, A321, A330, A340, A350, A380; Boeing 737, 747, 757, 767, 777, 787; Embraer E190 (`ERJ-190-100`), E195 (`ERJ-190-200`), E190-E2 (`ERJ-190-300`), E195-E2 (`ERJ-190-400`); COMAC C919. The Embraer terms use JetPhotos' aircraft labels. Family searches can match multiple variants, including the A320neo and 737 MAX.
+### `GET /health`
 
-The daily cache and rate limit cooldown are local to the running Worker instance or Cloudflare location. Restarting a local instance can cause a new selection, and edge locations may select independently. If JetPhotos returns HTTP 429, the API returns 429 with `Retry-After` and avoids new JetPhotos requests for at least five minutes (or longer if JetPhotos specifies it). JetPhotos requests can also fail when its anti-bot protection blocks the host.
+Returns `{"ok":true,"provider":"planespotters"}` without contacting Planespotters.
 
----
-
-## Hosting
-
-### A) Local / home machine (free, best success rate)
+## Check the running API
 
 ```bash
-npm install
-npm start
+curl -i -H "Authorization: Bearer YOUR_TOKEN" 'http://127.0.0.1:8787/search?registration=D-AIMA'
+curl -i -H "Authorization: Bearer YOUR_TOKEN" 'http://127.0.0.1:8787/potd'
+API_TOKEN=YOUR_TOKEN npm run test:api
 ```
 
-Keep it running with one of:
+The smoke test calls the real Planespotters API. Run it from the server to verify that server's network access. Unit tests use local mocks: `node --test scripts/*.test.mjs`.
 
-```bash
-# foreground
-npm start
+## Caching and errors
 
-# or pm2
-npm install -g pm2
-pm2 start npm --name jetphotos-api -- start
-pm2 save
-```
+Photo metadata is cached for six hours by default (`CACHE_TTL_SECONDS` in `wrangler.toml`, capped at 24 hours). Empty results are cached for five minutes. Concurrent identical lookups share one upstream request. After an upstream HTTP 429, new upstream calls pause for at least five minutes or for Planespotters' longer `Retry-After` value. The cooldown and caches are local to a Worker instance.
 
-#### Optional public URL from home (free tunnel)
+Photo routes return 401 for a missing or invalid token, 400 for unsupported searches, 429 for upstream rate limiting, and 502 for other upstream failures. They never return a JetPhotos result or silently fall back to scraping another site.
 
-```bash
-# terminal 1
-npm start
+## Planespotters usage
 
-# terminal 2
-cloudflared tunnel --url http://127.0.0.1:8787
-```
-
-Use the `https://...trycloudflare.com` URL as your public API.
-
----
-
-### B) VPS (Hetzner, DigitalOcean, Oracle Free Tier, etc.)
-
-> Your only cost is the VPS itself (can be $0 on free tiers). No scraper SaaS needed.
-
-```bash
-# on the VPS
-sudo apt update
-sudo apt install -y git nodejs npm
-git clone https://github.com/roowus/Jetphotos-API.git
-cd Jetphotos-API
-npm install
-
-# bind on all interfaces, port 8787
-npm start
-```
-
-Test from the VPS:
-
-```bash
-curl -s "http://127.0.0.1:8787/?page=1&keywords=N787BA&keywords-type=registration&keywords-contain=0" | jq '.count,.error'
-```
-
-If you get Cloudflare `403` on the VPS:
-- that VPS IP is blocked
-- try another region/provider, or run at home instead
-
-#### Nginx reverse proxy + HTTPS
-
-```nginx
-server {
-    listen 80;
-    server_name jetphotos-api.example.com;
-
-    location / {
-        proxy_pass http://127.0.0.1:8787;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    }
-}
-```
-
-```bash
-sudo certbot --nginx -d jetphotos-api.example.com
-```
-
-#### pm2 on VPS
-
-```bash
-sudo npm i -g pm2
-pm2 start npm --name jetphotos-api -- start
-pm2 save
-pm2 startup
-```
-
----
-
-### C) Cloudflare Workers edge deploy (optional, often blocked)
-
-This deploys the same Worker to `*.workers.dev`.
-
-```bash
-npm run deploy
-```
-
-Then:
-
-```bash
-curl -s "https://jetphotos-api.<your-subdomain>.workers.dev/health"
-curl -s "https://jetphotos-api.<your-subdomain>.workers.dev/?page=1&keywords=Boeing%20747&keywords-type=aircraft&keywords-contain=3"
-```
-
-**Expect possible `403`** — JetPhotos frequently blocks Cloudflare edge IPs.  
-If that happens, use **local** or **VPS** hosting instead. The code is the same; only the network path changes.
-
-There is no free reliable way to scrape JetPhotos from Workers edge alone.
-
-#### Recommended production setup
-
-1. Run this API on a home machine or VPS where `npm start` returns photos
-2. Put a reverse proxy or tunnel in front for HTTPS
-3. Point your app at that URL
-4. Skip edge deploy unless you confirm it works for your account/region
-
----
-
-## Environment
-
-| Name | Default | Where | Meaning |
-|------|---------|-------|---------|
-| `CACHE_TTL_SECONDS` | `21600` | `wrangler.toml` `[vars]` | Cache successful JSON for 6h |
-
----
-
-## Project layout
-
-```text
-worker.js         # API + JetPhotos parser (free workerd runtime)
-wrangler.toml     # local + deploy config
-package.json      # npm start / deploy scripts
-scripts/smoke-test.mjs
-```
-
----
-
-## Troubleshooting
-
-### `Failed to fetch source data: 403 Forbidden`
-Cloudflare blocked the current host IP.
-1. Run locally at home (`npm start`)
-2. Or move VPS region/provider
-3. Edge `workers.dev` deploy is the least likely to work
-
-### Local `npm start` works, deploy does not
-Expected. Keep using self-host (local/VPS/tunnel). Don’t rely on edge deploy for JetPhotos.
-
-### `count: 0`
-Search may be empty, or JetPhotos HTML markup changed. Check `meta.targetUrl` in a browser.
-
----
-
-## Notes
-
-- Unofficial and not affiliated with JetPhotos
-- Be polite: caching is enabled; avoid tight request loops
-- Review JetPhotos terms before heavy/production use
+Follow the [Photo API terms](https://www.planespotters.net/photo/api#terms): visible photographer credit, a link to the original page, unchanged URLs, direct image loading by the viewer, metadata caching for no more than 24 hours, and use only for your own apps or scripts. Do not offer this service as a public photo API or store/re-host its image files. Planespotters currently says its Photo API is unavailable to new users; existing users may continue under those terms.
 
 ## License
 
-MIT
+The code is MIT licensed. Photos remain the property of their photographers.

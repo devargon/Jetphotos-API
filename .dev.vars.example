@@ -1,3 +1,4 @@
-# No secrets required for the free self-hosted setup.
-# Optional override:
-# CACHE_TTL_SECONDS=21600
+# Copy this file to .dev.vars and replace the token with a random secret.
+API_TOKEN=replace-with-a-long-random-token
+# Identify your app and provide a contact URL or email for Planespotters.
+PLANESPOTTERS_USER_AGENT="Jetphotos-API/2.0.0 (+https://github.com/devargon/Jetphotos-API)"
